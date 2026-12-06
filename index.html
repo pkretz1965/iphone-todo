@@ -55,6 +55,7 @@
   .tools{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
   .tools button,.tools label{flex:1 1 45%;text-align:center;border:1px solid var(--line);background:#fff;
     color:var(--text);font-size:14px;padding:11px;border-radius:10px}
+  .tools button.wide{flex-basis:100%}
   .note{font-size:12px;color:var(--muted);margin-top:10px;line-height:1.4}
   .ov{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:20;display:none;align-items:flex-end;justify-content:center}
   .ov.show{display:flex}
@@ -76,7 +77,7 @@
 </head>
 <body>
 <header>
-  <h1>Meine Aufgaben <small>Version 2.0</small></h1>
+  <h1>Meine Aufgaben <small>Version 2.1</small></h1>
   <div class="seg" id="areaSeg"></div>
   <div class="filters" id="filterSeg"></div>
 </header>
@@ -84,11 +85,12 @@
   <div id="migrate"></div>
   <div id="cats"></div>
   <div class="tools">
+    <button id="btnWord" type="button" class="wide">Als Word-Datei exportieren</button>
     <button id="btnExport" type="button">Backup exportieren</button>
     <label for="fileImport">Backup importieren</label>
     <input id="fileImport" type="file" accept=".json,application/json" style="display:none">
   </div>
-  <div class="note">Die Aufgaben werden nur lokal in diesem Browser gespeichert. Bitte regelmässig «Backup exportieren» verwenden.</div>
+  <div class="note">Die Aufgaben werden nur lokal in diesem Browser gespeichert. Bitte regelmässig «Backup exportieren» verwenden. Die Word-Datei dient zum Lesen und Drucken und kann nicht wieder importiert werden.</div>
 </main>
 
 <div class="ov" id="ov"><div class="sheet" id="sheet"></div></div>
@@ -185,6 +187,105 @@ function findLegacyData(){
     }
   }catch(e){}
   return best;
+}
+
+/* ---------- Word-Export (echte .docx-Datei, ohne externe Bibliotheken) ---------- */
+var CRC_TABLE=(function(){var t=[],c,n,k;for(n=0;n<256;n++){c=n;for(k=0;k<8;k++)c=(c&1)?(0xEDB88320^(c>>>1)):(c>>>1);t[n]=c>>>0;}return t;})();
+function crc32(b){var c=0xFFFFFFFF;for(var i=0;i<b.length;i++)c=CRC_TABLE[(c^b[i])&0xFF]^(c>>>8);return (c^0xFFFFFFFF)>>>0;}
+function utf8(s){
+  if(typeof TextEncoder!=='undefined')return new TextEncoder().encode(s);
+  var u=unescape(encodeURIComponent(s)),a=new Uint8Array(u.length);for(var i=0;i<u.length;i++)a[i]=u.charCodeAt(i);return a;
+}
+function makeZip(files){
+  var parts=[],central=[],offset=0;
+  function u16(v){return [v&255,(v>>>8)&255];}
+  function u32(v){return [v&255,(v>>>8)&255,(v>>>16)&255,(v>>>24)&255];}
+  files.forEach(function(f){
+    var name=utf8(f.name),data=utf8(f.text),crc=crc32(data);
+    var common=[].concat(u16(20),u16(0x0800),u16(0),u16(0),u16(0x21),u32(crc),u32(data.length),u32(data.length),u16(name.length),u16(0));
+    var local=new Uint8Array([0x50,0x4B,0x03,0x04].concat(common));
+    parts.push(local,name,data);
+    var cen=new Uint8Array([0x50,0x4B,0x01,0x02].concat(u16(20),common,u16(0),u16(0),u16(0),u32(0),u32(offset)));
+    central.push(cen,name);
+    offset+=local.length+name.length+data.length;
+  });
+  var cenSize=0;central.forEach(function(p){cenSize+=p.length;});
+  var end=new Uint8Array([0x50,0x4B,0x05,0x06].concat(u16(0),u16(0),u16(files.length),u16(files.length),u32(cenSize),u32(offset),u16(0)));
+  var all=parts.concat(central,[end]),len=0;all.forEach(function(p){len+=p.length;});
+  var out=new Uint8Array(len),pos=0;all.forEach(function(p){out.set(p,pos);pos+=p.length;});
+  return out;
+}
+function x(s){return String(s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+function run(text,o){
+  o=o||{};
+  var pr=(o.b?'<w:b/>':'')+(o.strike?'<w:strike/>':'')+(o.color?'<w:color w:val="'+o.color+'"/>':'')+(o.sz?'<w:sz w:val="'+o.sz+'"/><w:szCs w:val="'+o.sz+'"/>':'');
+  return '<w:r>'+(pr?'<w:rPr>'+pr+'</w:rPr>':'')+'<w:t xml:space="preserve">'+x(text)+'</w:t></w:r>';
+}
+function para(runs,o){
+  o=o||{};
+  var pr='<w:spacing w:before="'+(o.before||0)+'" w:after="'+(o.after==null?0:o.after)+'"/>'+(o.keep?'<w:keepNext/>':'');
+  return '<w:p><w:pPr>'+pr+'</w:pPr>'+runs+'</w:p>';
+}
+function cell(w,content,fill){
+  return '<w:tc><w:tcPr><w:tcW w:w="'+w+'" w:type="dxa"/>'+(fill?'<w:shd w:val="clear" w:color="auto" w:fill="'+fill+'"/>':'')+'</w:tcPr>'+content+'</w:tc>';
+}
+var COLW=[1600,3700,3238,1100];
+var CAT_FILL={erledigen:'FDE2E2',terminieren:'DBEAFE',ueberwachen:'FFEDD5'};
+var CAT_COLOR={erledigen:'B91C1C',terminieren:'1D4ED8',ueberwachen:'C2410C'};
+function areaTable(areaId){
+  var head='<w:tr><w:trPr><w:tblHeader/></w:trPr>'+
+    ['Kategorie','Aufgabe','Teilaufgaben','Status'].map(function(h,i){return cell(COLW[i],para(run(h,{b:true,color:'FFFFFF'})),'1F2A37');}).join('')+'</w:tr>';
+  var rows='';
+  CATS.forEach(function(c){
+    var list=state.tasks.filter(function(t){return t.area===areaId&&t.cat===c.id;});
+    list.sort(function(a,b){return (a.done?1:0)-(b.done?1:0);});
+    list.forEach(function(t){
+      var subs=t.subtasks.length?t.subtasks.map(function(s){
+        return para(run((s.done?'\u2611 ':'\u2610 ')+s.text,{strike:s.done,color:s.done?'6B7280':null}));
+      }).join(''):para(run('\u2013',{color:'9CA3AF'}));
+      rows+='<w:tr><w:trPr><w:cantSplit/></w:trPr>'+
+        cell(COLW[0],para(run(c.label,{b:true,color:CAT_COLOR[c.id]})),CAT_FILL[c.id])+
+        cell(COLW[1],para(run(t.text,{strike:t.done,color:t.done?'6B7280':null})))+
+        cell(COLW[2],subs)+
+        cell(COLW[3],para(run(t.done?'Erledigt':'Offen',{color:t.done?'15803D':null})))+'</w:tr>';
+    });
+  });
+  if(!rows)return para(run('Keine Aufgaben',{color:'6B7280'}),{after:120});
+  var b='<w:top w:val="single" w:sz="4" w:color="BFC5CD"/><w:left w:val="single" w:sz="4" w:color="BFC5CD"/><w:bottom w:val="single" w:sz="4" w:color="BFC5CD"/><w:right w:val="single" w:sz="4" w:color="BFC5CD"/><w:insideH w:val="single" w:sz="4" w:color="BFC5CD"/><w:insideV w:val="single" w:sz="4" w:color="BFC5CD"/>';
+  return '<w:tbl><w:tblPr><w:tblW w:w="9638" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblBorders>'+b+'</w:tblBorders>'+
+    '<w:tblCellMar><w:top w:w="60" w:type="dxa"/><w:left w:w="100" w:type="dxa"/><w:bottom w:w="60" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar></w:tblPr>'+
+    '<w:tblGrid>'+COLW.map(function(w){return '<w:gridCol w:w="'+w+'"/>';}).join('')+'</w:tblGrid>'+head+rows+'</w:tbl>';
+}
+function buildDocx(){
+  var d=new Date(),p=function(n){return (n<10?'0':'')+n;};
+  var stamp=p(d.getDate())+'.'+p(d.getMonth()+1)+'.'+d.getFullYear()+', '+p(d.getHours())+':'+p(d.getMinutes())+' Uhr';
+  var body=para(run('Meine Aufgaben',{b:true,sz:36}),{after:60})+
+    para(run('Stand: '+stamp,{color:'6B7280'}),{after:240});
+  AREAS.forEach(function(a,i){
+    var all=state.tasks.filter(function(t){return t.area===a.id;});
+    var open=all.filter(function(t){return !t.done;}).length;
+    body+=para(run(a.label,{b:true,sz:28})+run('   '+open+' offen, '+(all.length-open)+' erledigt',{color:'6B7280',sz:20}),{before:i?360:0,after:120,keep:true});
+    body+=areaTable(a.id)+para('',{after:0});
+  });
+  var NS='xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+  var doc='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document '+NS+'><w:body>'+body+
+    '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="567" w:footer="567" w:gutter="0"/></w:sectPr></w:body></w:document>';
+  var styles='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles '+NS+'><w:docDefaults><w:rPrDefault><w:rPr>'+
+    '<w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:eastAsia="Arial" w:cs="Arial"/><w:sz w:val="20"/><w:szCs w:val="20"/><w:lang w:val="de-CH"/></w:rPr></w:rPrDefault>'+
+    '<w:pPrDefault><w:pPr><w:spacing w:after="0" w:line="264" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>'+
+    '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>';
+  var ct='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'+
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'+
+    '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'+
+    '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>';
+  var rels='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'+
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>';
+  var drels='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'+
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>';
+  return makeZip([
+    {name:'[Content_Types].xml',text:ct},{name:'_rels/.rels',text:rels},
+    {name:'word/document.xml',text:doc},{name:'word/_rels/document.xml.rels',text:drels},{name:'word/styles.xml',text:styles}
+  ]);
 }
 
 var state=load();
@@ -358,13 +459,20 @@ function render(){
   });
 }
 
-document.getElementById('btnExport').onclick=function(){
-  var d=new Date();var p=function(n){return (n<10?'0':'')+n;};
-  var name='todo_backup_'+d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'.json';
-  var blob=new Blob([JSON.stringify(state,null,2)],{type:'application/json'});
+function download(blob,name){
   var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;
   document.body.appendChild(a);a.click();
   setTimeout(function(){URL.revokeObjectURL(a.href);a.remove();},1500);
+}
+function dateStr(){var d=new Date(),p=function(n){return (n<10?'0':'')+n;};return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate());}
+
+document.getElementById('btnWord').onclick=function(){
+  try{
+    download(new Blob([buildDocx()],{type:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'}),'Aufgaben_'+dateStr()+'.docx');
+  }catch(e){alert('Word-Export nicht möglich: '+e.message);}
+};
+document.getElementById('btnExport').onclick=function(){
+  download(new Blob([JSON.stringify(state,null,2)],{type:'application/json'}),'todo_backup_'+dateStr()+'.json');
 };
 document.getElementById('fileImport').addEventListener('change',function(){
   var f=this.files&&this.files[0];var inputEl=this;if(!f)return;
